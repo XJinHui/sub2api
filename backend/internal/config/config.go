@@ -132,9 +132,19 @@ type Config struct {
 	SimpleModeKeyRateLimitEnabled bool `mapstructure:"simple_mode_key_rate_limit_enabled" yaml:"simple_mode_key_rate_limit_enabled"`
 }
 
-// SimpleModeConfig controls startup behavior in simple mode.
+// SimpleModeConfig controls optional behavior in simple mode.
 type SimpleModeConfig struct {
 	AutoCreateDefaultGroups bool `mapstructure:"auto_create_default_groups" yaml:"auto_create_default_groups"`
+	GroupIsolation          bool `mapstructure:"group_isolation" yaml:"group_isolation"`
+}
+
+// UsesSharedSimpleModePool reports whether scheduling may ignore account group bindings.
+func (c *Config) UsesSharedSimpleModePool() bool {
+	return c != nil && c.RunMode == RunModeSimple && !c.SimpleMode.GroupIsolation
+}
+
+func (c *Config) SimpleModeGroupIsolationEnabled() bool {
+	return c != nil && c.RunMode == RunModeSimple && c.SimpleMode.GroupIsolation
 }
 
 // MCPConfig fixes the public resource URL used by OAuth discovery and tokens.
@@ -1143,6 +1153,9 @@ type GatewayConfig struct {
 	// CodexImageGenerationBridgeEnabled: 是否为 Codex `/v1/responses` 自动注入 image_generation 工具和桥接指令。
 	// 默认关闭，避免纯文本 Codex 请求被意外改写；显式携带 image_generation 工具的请求仍按分组能力转发。
 	CodexImageGenerationBridgeEnabled bool `mapstructure:"codex_image_generation_bridge_enabled"`
+	// CodexVideoReadBridgeEnabled: 是否启用基于 OpenAI OAuth 的进程内内存 MP4 暂存（/v1/files）与 `/v1/responses` video_read 服务端桥接。
+	// 默认关闭（需显式开启）。暂存文件仅驻留当前实例内存（不落盘、不写入 Redis），多副本部署需在网关/负载均衡层按 Authorization 头保持副本亲和。
+	CodexVideoReadBridgeEnabled bool `mapstructure:"codex_video_read_bridge_enabled"`
 	// ForcedCodexInstructionsTemplateFile: 服务端强制附加到 Codex 顶层 instructions 的模板文件路径。
 	// 模板渲染后会直接覆盖最终 instructions；若需要保留客户端 system 转换结果，请在模板中显式引用 {{ .ExistingInstructions }}。
 	ForcedCodexInstructionsTemplateFile string `mapstructure:"forced_codex_instructions_template_file"`
@@ -1196,6 +1209,9 @@ type GatewayConfig struct {
 
 	// StreamDataIntervalTimeout: 流数据间隔超时（秒），0表示禁用
 	StreamDataIntervalTimeout int `mapstructure:"stream_data_interval_timeout"`
+	// NonStreamClientDisconnectTimeout: 非流式请求客户端断开后继续等待上游完成并计费的上限（秒），
+	// 0 表示不等待（客户端断开即取消上游请求）。仅 Anthropic 网关入口生效。
+	NonStreamClientDisconnectTimeout int `mapstructure:"non_stream_client_disconnect_timeout"`
 	// StreamKeepaliveInterval: 流式 keepalive 间隔（秒），0表示禁用
 	StreamKeepaliveInterval int `mapstructure:"stream_keepalive_interval"`
 	// ImageStreamDataIntervalTimeout: 图片流数据间隔超时（秒），0表示禁用
@@ -1214,6 +1230,9 @@ type GatewayConfig struct {
 	LogUpstreamErrorBody bool `mapstructure:"log_upstream_error_body"`
 	// 上游错误响应体记录最大字节数（超过会截断）
 	LogUpstreamErrorBodyMaxBytes int `mapstructure:"log_upstream_error_body_max_bytes"`
+	// RetryAfterMaxSeconds 限制下发给客户端的 Retry-After 秒数（默认 300）：
+	// 上游或账号池给出的恢复时间可能长达数小时，客户端按原值冷却会长时间挂起。
+	RetryAfterMaxSeconds int `mapstructure:"retry_after_max_seconds"`
 
 	// API-key 账号在客户端未提供 anthropic-beta 时，是否按需自动补齐（默认关闭以保持兼容）
 	InjectBetaForAPIKey bool `mapstructure:"inject_beta_for_apikey"`
@@ -1228,6 +1247,8 @@ type GatewayConfig struct {
 	// Gemini 同账号重试次数（429/5xx 等可重试错误在换号前对同一账号的重发次数，不含首次请求）
 	MaxSameAccountRetriesGemini int `mapstructure:"max_same_account_retries_gemini"`
 
+	// Let the upstream decide whether to stream thought summaries on Antigravity Gemini compatibility requests.
+	AntigravityGeminiOmitIncludeThoughts bool `mapstructure:"antigravity_gemini_omit_include_thoughts"`
 	// Antigravity 429 fallback 限流时间（分钟），解析重置时间失败时使用
 	AntigravityFallbackCooldownMinutes int `mapstructure:"antigravity_fallback_cooldown_minutes"`
 
@@ -1244,6 +1265,10 @@ type GatewayConfig struct {
 	UserGroupRateCacheTTLSeconds int `mapstructure:"user_group_rate_cache_ttl_seconds"`
 	// ModelsListCacheTTLSeconds: /v1/models 模型列表短缓存 TTL（秒）
 	ModelsListCacheTTLSeconds int `mapstructure:"models_list_cache_ttl_seconds"`
+
+	// UpstreamGzipRequestHosts: 需要 gzip 压缩上游请求体的主机名白名单（默认空=关闭）。
+	// 仅对可重放的 application/json 请求体生效；用于只接受 gzip 编码的上游（如 opencode.ai）。
+	UpstreamGzipRequestHosts []string `mapstructure:"upstream_gzip_request_hosts"`
 
 	// UserMessageQueue: 用户消息串行队列配置
 	// 对 role:"user" 的真实用户消息实施账号级串行化 + RPM 自适应延迟
@@ -1320,15 +1345,17 @@ type GatewayOpenAIHTTP2Config struct {
 }
 
 // GatewayOpenAIProxyStreamCircuitConfig controls the bounded, in-process
-// proxy-ID circuit used for incomplete OpenAI Responses SSE streams.
+// account+proxy circuit used for incomplete OpenAI Responses SSE streams.
+// Entries are scoped to the account that owned the stream, so one account
+// cannot quarantine other accounts that share the same egress proxy.
 type GatewayOpenAIProxyStreamCircuitConfig struct {
-	// Disabled: 完全关闭代理断流熔断（默认开启）。
+	// Disabled: 完全关闭账号+代理断流熔断（默认开启）。
 	Disabled bool `mapstructure:"disabled"`
-	// FailureThreshold: 统计窗口内多少次断流后隔离代理。
+	// FailureThreshold: 统计窗口内多少次断流后隔离该账号在该代理上的熔断项。
 	FailureThreshold int `mapstructure:"failure_threshold"`
 	// WindowSeconds: 断流统计窗口（秒）。
 	WindowSeconds int `mapstructure:"window_seconds"`
-	// TTLSeconds: 代理隔离持续时间（秒）。
+	// TTLSeconds: 熔断项隔离持续时间（秒）。
 	TTLSeconds int `mapstructure:"ttl_seconds"`
 }
 
@@ -1419,7 +1446,9 @@ type GatewayOpenAIWSConfig struct {
 	ClientReadLimitBytes int64 `mapstructure:"client_read_limit_bytes"`
 	// HTTPBridgeEnabled: 首包过大时，保持客户端 WS，改用 HTTP Responses 上游。
 	HTTPBridgeEnabled bool `mapstructure:"http_bridge_enabled"`
-	// HTTPBridgeThresholdBytes: 触发 HTTP bridge 的入站 WS payload 阈值。
+	// HTTPBridgeThresholdBytes caps the first-message size from which a WebSocket session is
+	// bridged to HTTP. Zero (the default) follows the limit announced by the upstream handshake
+	// (x-codex-websocket-max-message-bytes) and falls back to 15 MiB until one is known.
 	HTTPBridgeThresholdBytes int64 `mapstructure:"http_bridge_threshold_bytes"`
 
 	// Feature 开关：v2 优先于 v1
@@ -1965,6 +1994,17 @@ func load(allowMissingJWTSecret bool) (*Config, error) {
 		return nil, fmt.Errorf("bind ENABLE_SERVER_TIMING: %w", err)
 	}
 
+	// []string 无法被 mapstructure 从环境变量字符串直接反序列化，这里显式解析逗号分隔的主机白名单。
+	if raw, ok := os.LookupEnv("GATEWAY_UPSTREAM_GZIP_REQUEST_HOSTS"); ok {
+		hosts := make([]string, 0, 4)
+		for _, host := range strings.Split(raw, ",") {
+			if host = strings.TrimSpace(host); host != "" {
+				hosts = append(hosts, host)
+			}
+		}
+		viper.Set("gateway.upstream_gzip_request_hosts", hosts)
+	}
+
 	// 默认值
 	setDefaults()
 
@@ -2170,6 +2210,7 @@ func setDefaults() {
 	viper.SetDefault("run_mode", RunModeStandard)
 	viper.SetDefault("gateway.min_output_tokens", 128)
 	viper.SetDefault("simple_mode.auto_create_default_groups", true)
+	viper.SetDefault("simple_mode.group_isolation", false)
 	viper.SetDefault("simple_mode_key_rate_limit_enabled", false)
 
 	// Server
@@ -2234,6 +2275,8 @@ func setDefaults() {
 		"api.minimaxi.com", // MiniMax CN quota + inference
 		"api.minimax.io",   // MiniMax intl; frozen allowlists must add this host to use the intl site
 		"opencode.ai",
+		"ollama.com",
+		"www.ollama.com",
 		"generativelanguage.googleapis.com",
 		"cloudcode-pa.googleapis.com",
 		"*.openai.azure.com",
@@ -2554,6 +2597,7 @@ func setDefaults() {
 	viper.SetDefault("idempotency.cleanup_batch_size", 500)
 
 	// Gateway
+	viper.SetDefault("gateway.upstream_gzip_request_hosts", []string{})
 	viper.SetDefault("gateway.response_header_timeout", 600) // 600秒(10分钟)等待上游响应头，LLM高负载时可能排队较久
 	viper.SetDefault("gateway.openai_response_header_timeout", 0)
 	viper.SetDefault("gateway.disable_openai_transport_error_cooldown", false)
@@ -2562,6 +2606,7 @@ func setDefaults() {
 	viper.SetDefault("gateway.openai_high_effort_first_output_timeout_seconds", 0)
 	viper.SetDefault("gateway.log_upstream_error_body", true)
 	viper.SetDefault("gateway.log_upstream_error_body_max_bytes", 2048)
+	viper.SetDefault("gateway.retry_after_max_seconds", 300)
 	viper.SetDefault("gateway.inject_beta_for_apikey", false)
 	viper.SetDefault("gateway.failover_on_400", false)
 	viper.SetDefault("gateway.max_account_switches", 10)
@@ -2571,6 +2616,7 @@ func setDefaults() {
 	viper.SetDefault("gateway.disable_codex_identity_enforcement", false)
 	viper.SetDefault("gateway.disable_codex_originator_normalization", false)
 	viper.SetDefault("gateway.codex_image_generation_bridge_enabled", false)
+	viper.SetDefault("gateway.codex_video_read_bridge_enabled", false)
 	viper.SetDefault("gateway.openai_passthrough_allow_timeout_headers", false)
 	viper.SetDefault("gateway.openai_compact_model", "gpt-5.5")
 	viper.SetDefault("gateway.live.max_session_duration_seconds", 3600)
@@ -2591,7 +2637,7 @@ func setDefaults() {
 	viper.SetDefault("gateway.openai_ws.prewarm_generate_enabled", false)
 	viper.SetDefault("gateway.openai_ws.client_read_limit_bytes", 64*1024*1024)
 	viper.SetDefault("gateway.openai_ws.http_bridge_enabled", true)
-	viper.SetDefault("gateway.openai_ws.http_bridge_threshold_bytes", 15*1024*1024)
+	viper.SetDefault("gateway.openai_ws.http_bridge_threshold_bytes", 0)
 	viper.SetDefault("gateway.openai_ws.responses_websockets", false)
 	viper.SetDefault("gateway.openai_ws.responses_websockets_v2", true)
 	viper.SetDefault("gateway.openai_ws.max_conns_per_account", 128)
@@ -2659,6 +2705,7 @@ func setDefaults() {
 	viper.SetDefault("gateway.image_concurrency.overflow_mode", ImageConcurrencyOverflowModeReject)
 	viper.SetDefault("gateway.image_concurrency.wait_timeout_seconds", 30)
 	viper.SetDefault("gateway.image_concurrency.max_waiting_requests", 100)
+	viper.SetDefault("gateway.antigravity_gemini_omit_include_thoughts", false)
 	viper.SetDefault("gateway.antigravity_fallback_cooldown_minutes", 1)
 	viper.SetDefault("gateway.antigravity_extra_retries", 10)
 	viper.SetDefault("gateway.max_body_size", int64(256*1024*1024))
@@ -2686,6 +2733,7 @@ func setDefaults() {
 	viper.SetDefault("gateway.client_idle_ttl_seconds", 900)
 	viper.SetDefault("gateway.concurrency_slot_ttl_minutes", 30) // 并发槽位过期时间（支持超长请求）
 	viper.SetDefault("gateway.stream_data_interval_timeout", 180)
+	viper.SetDefault("gateway.non_stream_client_disconnect_timeout", 1800)
 	viper.SetDefault("gateway.stream_keepalive_interval", 10)
 	viper.SetDefault("gateway.image_stream_data_interval_timeout", 900)
 	viper.SetDefault("gateway.image_stream_keepalive_interval", 10)
@@ -3601,6 +3649,13 @@ func (c *Config) Validate() error {
 		(c.Gateway.StreamDataIntervalTimeout < 30 || c.Gateway.StreamDataIntervalTimeout > 300) {
 		return fmt.Errorf("gateway.stream_data_interval_timeout must be 0 or between 30-300 seconds")
 	}
+	if c.Gateway.NonStreamClientDisconnectTimeout < 0 {
+		return fmt.Errorf("gateway.non_stream_client_disconnect_timeout must be non-negative")
+	}
+	if c.Gateway.NonStreamClientDisconnectTimeout != 0 &&
+		(c.Gateway.NonStreamClientDisconnectTimeout < 30 || c.Gateway.NonStreamClientDisconnectTimeout > 3600) {
+		return fmt.Errorf("gateway.non_stream_client_disconnect_timeout must be 0 or between 30-3600 seconds")
+	}
 	if c.Gateway.StreamKeepaliveInterval < 0 {
 		return fmt.Errorf("gateway.stream_keepalive_interval must be non-negative")
 	}
@@ -3692,9 +3747,6 @@ func (c *Config) Validate() error {
 	}
 	if c.Gateway.OpenAIWS.HTTPBridgeThresholdBytes < 0 {
 		return fmt.Errorf("gateway.openai_ws.http_bridge_threshold_bytes must be non-negative")
-	}
-	if c.Gateway.OpenAIWS.HTTPBridgeEnabled && c.Gateway.OpenAIWS.HTTPBridgeThresholdBytes == 0 {
-		return fmt.Errorf("gateway.openai_ws.http_bridge_threshold_bytes must be positive when http_bridge_enabled is true")
 	}
 	if c.Gateway.OpenAIWS.FallbackCooldownSeconds < 0 {
 		return fmt.Errorf("gateway.openai_ws.fallback_cooldown_seconds must be non-negative")
