@@ -330,7 +330,7 @@ func neutralizeLeadingIdentity(text string) string {
 
 func stripClaudeAttribution(text string) string {
 	trimmed := strings.TrimLeft(text, " \t\r\n")
-	if !strings.HasPrefix(trimmed, "x-anthropic-billing-header:") {
+	if !strings.HasPrefix(trimmed, "x-anthropic-billing-header: ") {
 		return text
 	}
 	end := strings.IndexAny(trimmed, "\r\n")
