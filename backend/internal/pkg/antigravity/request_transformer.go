@@ -310,6 +310,10 @@ var systemIdentityOpeners = []*regexp.Regexp{
 // Only Antigravity forwarding should use this; native Anthropic may require attribution.
 func NeutralizeSystemIdentity(text string) string {
 	text = stripClaudeAttribution(text)
+	return neutralizeLeadingIdentity(text)
+}
+
+func neutralizeLeadingIdentity(text string) string {
 	for _, re := range systemIdentityOpeners {
 		if loc := re.FindStringIndex(text); loc != nil {
 			if strings.HasPrefix(text[loc[1]:], ",") {
@@ -340,11 +344,22 @@ func stripClaudeAttribution(text string) string {
 	return rest
 }
 
-// NormalizeClaudeSystemText removes client billing metadata and normalizes a
-// leading Claude identity before forwarding system instructions to Google.
-// User instructions after the opener, including vendor mentions, are preserved.
+// NormalizeClaudeSystemText normalizes a leading Claude identity before
+// forwarding system instructions to Google. Unlike NeutralizeSystemIdentity it
+// only strips a complete leading billing-header line (exact separator and a
+// line break), so partial or embedded near-matches in user content survive.
 func NormalizeClaudeSystemText(text string) string {
-	return NeutralizeSystemIdentity(text)
+	trimmed := strings.TrimLeft(text, " \t\r\n")
+	if strings.HasPrefix(trimmed, "x-anthropic-billing-header: ") {
+		if end := strings.IndexAny(trimmed, "\r\n"); end >= 0 {
+			rest := trimmed[end+1:]
+			if trimmed[end] == '\r' {
+				rest = strings.TrimPrefix(rest, "\n")
+			}
+			text = rest
+		}
+	}
+	return neutralizeLeadingIdentity(text)
 }
 
 // buildSystemInstruction 构建 systemInstruction（与 Antigravity-Manager 保持一致）

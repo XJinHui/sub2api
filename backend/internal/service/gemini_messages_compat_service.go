@@ -3731,7 +3731,7 @@ func extractClaudeSystemText(system any, filter func(string) string) string {
 		if filter != nil {
 			v = filter(v)
 		}
-		return strings.TrimSpace(antigravity.NormalizeClaudeSystemText(v))
+		return antigravity.NormalizeClaudeSystemText(strings.TrimSpace(v))
 	case []any:
 		var parts []string
 		for _, p := range v {
